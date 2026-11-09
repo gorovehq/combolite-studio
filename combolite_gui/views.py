@@ -1005,6 +1005,16 @@ class OverviewView(Gtk.ScrolledWindow):
             row.add_suffix(Gtk.Label(label=str(v), css_classes=["mono", "dim-label"], selectable=True))
             self.file_group.add(row)
             self._rows.append((row, self.file_group))
+        try:
+            dedup = backend.dedup_stats()
+            if dedup.get("events", 0) > 0 or dedup.get("bytes_saved", 0) > 0:
+                saved_str = short(dedup.get("bytes_saved", 0)) + "B"
+                drow = Adw.ActionRow(title="Deduplication", subtitle=f"{dedup.get('events', 0)} events logged", use_markup=False)
+                drow.add_suffix(Gtk.Label(label=f"{saved_str} saved", css_classes=["mono", "dim-label"], selectable=True))
+                self.file_group.add(drow)
+                self._rows.append((drow, self.file_group))
+        except Exception:
+            pass
 
 
 

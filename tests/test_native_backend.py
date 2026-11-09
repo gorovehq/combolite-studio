@@ -320,6 +320,21 @@ class TestNativeBackend(unittest.TestCase):
             self.backend.execute("select count(*) from users")
         self.assertIn("CMBQL error", str(ctx.exception))
 
+    def test_12_compact_and_dedup(self):
+        self.backend.create(self.db_path)
+        moved, reclaimed = self.backend.compact()
+        self.assertIsInstance(moved, int)
+        self.assertIsInstance(reclaimed, int)
+
+        swept = self.backend.dedup_sweep()
+        self.assertIsInstance(swept, int)
+
+        stats = self.backend.dedup_stats()
+        self.assertIn("events", stats)
+        self.assertIn("bytes_saved", stats)
+        self.assertEqual(stats["events"], 0)
+        self.assertEqual(stats["bytes_saved"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

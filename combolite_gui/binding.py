@@ -563,6 +563,27 @@ class cdb_link(Structure):
     ]
 
 
+class cdb_dedup_target(Structure):
+    _fields_ = [
+        ("store_id", c_uint64),
+        ("entry_id", c_uint64),
+        ("raw_bytes", c_uint64),
+    ]
+
+
+class cdb_dedup_event(Structure):
+    _fields_ = [
+        ("ts", c_int64),
+        ("seq", c_uint64),
+        ("hash", c_uint8 * 32),
+        ("raw_bytes", c_uint64),
+        ("bytes_saved", c_uint64),
+        ("source_store", c_uint64),
+        ("source_entry", c_uint64),
+        ("target_entry", c_uint64),
+    ]
+
+
 class cdb_ts_tag(Structure):
     _fields_ = [
         ("key", c_char_p),
@@ -1089,6 +1110,30 @@ class ComboliteLib:
 
         c.cdb_value_object_next.argtypes = [POINTER(cdb_value_iter), POINTER(c_uint64), POINTER(cdb_value), POINTER(c_int)]
         c.cdb_value_object_next.restype = c_int
+
+        # Deduplication (M26b)
+        _dedup_fn = getattr(c, "cdb_dedup_compute_hash", None)
+        if _dedup_fn is not None:
+            c.cdb_dedup_compute_hash.argtypes = [POINTER(cdb_db), c_void_p, c_size_t, POINTER(c_uint8 * 32)]
+            c.cdb_dedup_compute_hash.restype = c_int
+
+            c.cdb_dedup_lookup.argtypes = [POINTER(cdb_db), POINTER(c_uint8 * 32), POINTER(cdb_dedup_target), POINTER(c_int)]
+            c.cdb_dedup_lookup.restype = c_int
+
+            c.cdb_dedup_register.argtypes = [POINTER(cdb_db), POINTER(c_uint8 * 32), c_uint64, c_uint64, c_uint64]
+            c.cdb_dedup_register.restype = c_int
+
+            c.cdb_dedup_link.argtypes = [POINTER(cdb_db), c_uint64, c_uint64, c_uint64, c_uint64]
+            c.cdb_dedup_link.restype = c_int
+
+            c.cdb_dedup_log_event.argtypes = [POINTER(cdb_db), POINTER(c_uint8 * 32), c_uint64, c_uint64, c_uint64, c_uint64, c_uint64]
+            c.cdb_dedup_log_event.restype = c_int
+
+            c.cdb_dedup_query_events.argtypes = [POINTER(cdb_db), c_uint64, POINTER(cdb_dedup_event), POINTER(c_size_t)]
+            c.cdb_dedup_query_events.restype = c_int
+
+            c.cdb_dedup_sweep.argtypes = [POINTER(cdb_db), POINTER(c_uint64)]
+            c.cdb_dedup_sweep.restype = c_int
 
 
 # ---------------------------------------------------------------------------

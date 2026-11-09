@@ -518,7 +518,7 @@ class NativeBackend(Backend):
         EventArray = self.b_types["cdb_dedup_event"] * max_events
         events = EventArray()
         count = self.ctypes.c_size_t(0)
-        s = fn(self.ctypes.byref(self._db), max_events, events, self.ctypes.byref(count))
+        s = fn(self.ctypes.byref(self._db), 0, 0x7FFFFFFFFFFFFFFF, events, max_events, self.ctypes.byref(count))
         if s != self.b_types["CDB_OK"]:
             return {"events": 0, "bytes_saved": 0}
         total_saved = sum(events[i].bytes_saved for i in range(count.value))

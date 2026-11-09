@@ -1114,22 +1114,22 @@ class ComboliteLib:
         # Deduplication (M26b)
         _dedup_fn = getattr(c, "cdb_dedup_compute_hash", None)
         if _dedup_fn is not None:
-            c.cdb_dedup_compute_hash.argtypes = [POINTER(cdb_db), c_void_p, c_size_t, POINTER(c_uint8 * 32)]
+            c.cdb_dedup_compute_hash.argtypes = [POINTER(cdb_db), c_uint64, c_void_p, c_size_t, POINTER(c_uint8 * 32)]
             c.cdb_dedup_compute_hash.restype = c_int
 
             c.cdb_dedup_lookup.argtypes = [POINTER(cdb_db), POINTER(c_uint8 * 32), POINTER(cdb_dedup_target), POINTER(c_int)]
             c.cdb_dedup_lookup.restype = c_int
 
-            c.cdb_dedup_register.argtypes = [POINTER(cdb_db), POINTER(c_uint8 * 32), c_uint64, c_uint64, c_uint64]
+            c.cdb_dedup_register.argtypes = [POINTER(cdb_db), POINTER(c_uint8 * 32), POINTER(cdb_dedup_target)]
             c.cdb_dedup_register.restype = c_int
 
             c.cdb_dedup_link.argtypes = [POINTER(cdb_db), c_uint64, c_uint64, c_uint64, c_uint64]
             c.cdb_dedup_link.restype = c_int
 
-            c.cdb_dedup_log_event.argtypes = [POINTER(cdb_db), POINTER(c_uint8 * 32), c_uint64, c_uint64, c_uint64, c_uint64, c_uint64]
+            c.cdb_dedup_log_event.argtypes = [POINTER(cdb_db), POINTER(cdb_dedup_event)]
             c.cdb_dedup_log_event.restype = c_int
 
-            c.cdb_dedup_query_events.argtypes = [POINTER(cdb_db), c_uint64, POINTER(cdb_dedup_event), POINTER(c_size_t)]
+            c.cdb_dedup_query_events.argtypes = [POINTER(cdb_db), c_int64, c_int64, POINTER(cdb_dedup_event), c_size_t, POINTER(c_size_t)]
             c.cdb_dedup_query_events.restype = c_int
 
             c.cdb_dedup_sweep.argtypes = [POINTER(cdb_db), POINTER(c_uint64)]

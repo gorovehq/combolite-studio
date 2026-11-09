@@ -148,6 +148,11 @@ class Backend:
     def proc_save(self, proc: Procedure) -> None: self._todo("proc_save")
     def proc_delete(self, name: str) -> None: self._todo("proc_delete")
 
+    # maintenance & deduplication (M26b)
+    def compact(self, max_moves: int = 0xFFFFFFFFFFFFFFFF) -> tuple[int, int]: self._todo("compact")
+    def dedup_sweep(self) -> int: self._todo("dedup_sweep")
+    def dedup_stats(self) -> dict: return {"events": 0, "bytes_saved": 0}
+
 
 class NativeBackend(Backend):
     """Bridge to the real C99 library.
@@ -472,6 +477,54 @@ class NativeBackend(Backend):
             "Format": "v0 (C99 native)",
             "Journal": "write-ahead/rollback",
             "Last checkpoint": time.strftime("%Y-%m-%d %H:%M")
+        }
+
+    def compact(self, max_moves: int = 0xFFFFFFFFFFFFFFFF) -> tuple[int, int]:
+        if not self.is_open:
+            raise BackendError("Database is not open")
+        moved = self.ctypes.c_uint64(0)
+        reclaimed = self.ctypes.c_uint64(0)
+        s = self.clib.lib.cdb_db_compact(
+            self.ctypes.byref(self._db),
+            self.ctypes.c_uint64(max_moves),
+            self.ctypes.byref(moved),
+            self.ctypes.byref(reclaimed),
+        )
+        if s != self.b_types["CDB_OK"]:
+            err_msg = self.b_types["status_str"](self.clib, s)
+            raise BackendError(f"Compact failed: {err_msg}")
+        return (moved.value, reclaimed.value)
+
+    def dedup_sweep(self) -> int:
+        if not self.is_open:
+            raise BackendError("Database is not open")
+        fn = getattr(self.clib.lib, "cdb_dedup_sweep", None)
+        if fn is None:
+            return 0
+        swept = self.ctypes.c_uint64(0)
+        s = fn(self.ctypes.byref(self._db), self.ctypes.byref(swept))
+        if s != self.b_types["CDB_OK"]:
+            err_msg = self.b_types["status_str"](self.clib, s)
+            raise BackendError(f"Dedup sweep failed: {err_msg}")
+        return swept.value
+
+    def dedup_stats(self) -> dict:
+        if not self.is_open:
+            return {"events": 0, "bytes_saved": 0}
+        fn = getattr(self.clib.lib, "cdb_dedup_query_events", None)
+        if fn is None:
+            return {"events": 0, "bytes_saved": 0}
+        max_events = 1000
+        EventArray = self.b_types["cdb_dedup_event"] * max_events
+        events = EventArray()
+        count = self.ctypes.c_size_t(0)
+        s = fn(self.ctypes.byref(self._db), max_events, events, self.ctypes.byref(count))
+        if s != self.b_types["CDB_OK"]:
+            return {"events": 0, "bytes_saved": 0}
+        total_saved = sum(events[i].bytes_saved for i in range(count.value))
+        return {
+            "events": count.value,
+            "bytes_saved": total_saved,
         }
 
     def _find_store_id(self, name: str) -> int:
@@ -2128,6 +2181,9 @@ class MockBackend(Backend):
 
     def open(self, path): self.path = path
     def create(self, path): self.path = path
+    def compact(self, max_moves: int = 0xFFFFFFFFFFFFFFFF) -> tuple[int, int]: return (0, 0)
+    def dedup_sweep(self) -> int: return 0
+    def dedup_stats(self) -> dict: return {"events": 0, "bytes_saved": 0}
 
     def file_info(self):
         return {"Path": self.path, "Size": "18.4 MiB", "Page size": "4096 B", "Format": "v0 (unstable)",

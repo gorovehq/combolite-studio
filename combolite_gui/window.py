@@ -62,6 +62,9 @@ class MainWindow(Adw.ApplicationWindow):
         db.append("Open Database…", "win.open")
         db.append("Close Database", "win.close-db")
         menu.append_section(None, db)
+        tools = Gio.Menu()
+        tools.append("Compact & Deduplicate…", "win.compact")
+        menu.append_section("Tools", tools)
         app_s = Gio.Menu()
         app_s.append("Toggle Dark Mode", "app.toggle-theme")
         app_s.append("About Combolite Studio", "app.about")
@@ -197,7 +200,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _sync_state(self):
         is_open = self.backend.is_open
-        for name in ("close-db", "refresh", "run-query", "console"):
+        for name in ("close-db", "refresh", "run-query", "console", "compact"):
             self.lookup_action(name).set_enabled(is_open)
         self._rebuild_sidebar()
         self.status.set_visible(is_open)
@@ -231,6 +234,7 @@ class MainWindow(Adw.ApplicationWindow):
             ("run-query", lambda *_: self.console.run(), ["<primary>Return"]),
             ("console", lambda *_: self._select_kind("console"), ["<primary>e"]),
             ("focus-search", lambda *_: self.sidebar_search.grab_focus(), ["<primary>k"]),
+            ("compact", self._on_compact, []),
         ):
             a = Gio.SimpleAction.new(name, None)
             a.connect("activate", cb)
@@ -276,6 +280,19 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_close(self, *_):
         self._call(self.backend.close)
         self._sync_state()
+
+    def _on_compact(self, *_):
+        if not getattr(self.backend, "is_open", False):
+            self.toast("No database open")
+            return
+        try:
+            moved, reclaimed = self.backend.compact()
+            stats = self.backend.dedup_stats()
+            saved = stats.get("bytes_saved", 0)
+            self.toast(f"Compaction complete: {moved} pages moved, {reclaimed} reclaimed ({saved} bytes saved via dedup)")
+            self._sync_state()
+        except Exception as e:
+            self.toast(f"Compaction failed: {e}")
 
     def _on_refresh(self, *_):
         row = self.current

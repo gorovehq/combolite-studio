@@ -563,6 +563,11 @@ class cdb_link(Structure):
     ]
 
 
+CDB_DEDUP_KEY_LEN = 32
+CDB_DEDUP_STORE_ID = 2
+CDB_DEDUP_MIN_CHUNK_BYTES = 64
+
+
 class cdb_dedup_target(Structure):
     _fields_ = [
         ("store_id", c_uint64),
@@ -1134,6 +1139,20 @@ class ComboliteLib:
 
             c.cdb_dedup_sweep.argtypes = [POINTER(cdb_db), POINTER(c_uint64)]
             c.cdb_dedup_sweep.restype = c_int
+
+        _norm_fn = getattr(c, "cdb_dedup_normalize_text", None)
+        if _norm_fn is not None:
+            c.cdb_dedup_normalize_text.argtypes = [c_char_p, c_size_t, c_char_p, c_size_t, POINTER(c_size_t)]
+            c.cdb_dedup_normalize_text.restype = c_int
+
+            c.cdb_dedup_next_paragraph.argtypes = [c_char_p, c_size_t, POINTER(c_size_t), POINTER(c_size_t), POINTER(c_size_t)]
+            c.cdb_dedup_next_paragraph.restype = c_int
+
+            c.cdb_dedup_compute_hash_normalized.argtypes = [
+                POINTER(cdb_db), c_uint64, c_char_p, c_size_t, c_char_p, c_size_t, c_size_t,
+                POINTER(c_uint8 * 32), POINTER(c_size_t), POINTER(c_int)
+            ]
+            c.cdb_dedup_compute_hash_normalized.restype = c_int
 
 
 # ---------------------------------------------------------------------------

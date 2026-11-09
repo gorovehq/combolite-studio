@@ -335,6 +335,58 @@ class TestNativeBackend(unittest.TestCase):
         self.assertEqual(stats["events"], 0)
         self.assertEqual(stats["bytes_saved"], 0)
 
+    def test_13_dedup_normalization_bindings(self):
+        import ctypes
+        self.backend.create(self.db_path)
+        lib = self.backend.clib.lib
+
+        # 1. Test cdb_dedup_normalize_text
+        raw = b"   \tHello,    world!  \r\n\r\n\r\nNext   line.  \r\n"
+        out_buf = ctypes.create_string_buffer(256)
+        out_len = ctypes.c_size_t(0)
+        rc = lib.cdb_dedup_normalize_text(raw, len(raw), out_buf, len(out_buf), ctypes.byref(out_len))
+        self.assertEqual(rc, 0)
+        norm_text = out_buf.raw[:out_len.value].decode("utf-8")
+        self.assertEqual(norm_text, "Hello, world!\n\nNext line.")
+
+        # 2. Test cdb_dedup_next_paragraph
+        doc = b"Paragraph 1\r\n\r\nParagraph 2\n\nParagraph 3"
+        cursor = ctypes.c_size_t(0)
+        p_start = ctypes.c_size_t(0)
+        p_len = ctypes.c_size_t(0)
+
+        rc = lib.cdb_dedup_next_paragraph(doc, len(doc), ctypes.byref(cursor), ctypes.byref(p_start), ctypes.byref(p_len))
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc[p_start.value : p_start.value + p_len.value], b"Paragraph 1")
+
+        rc = lib.cdb_dedup_next_paragraph(doc, len(doc), ctypes.byref(cursor), ctypes.byref(p_start), ctypes.byref(p_len))
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc[p_start.value : p_start.value + p_len.value], b"Paragraph 2")
+
+        # 3. Test cdb_dedup_compute_hash_normalized
+        scratch = ctypes.create_string_buffer(256)
+        hash_out = (ctypes.c_uint8 * 32)()
+        norm_len = ctypes.c_size_t(0)
+        skipped = ctypes.c_int(0)
+
+        # Tiny text < 64 bytes is skipped
+        rc = lib.cdb_dedup_compute_hash_normalized(
+            self.backend._db, 0, b"tiny", 4, scratch, len(scratch), 64,
+            ctypes.byref(hash_out), ctypes.byref(norm_len), ctypes.byref(skipped)
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(skipped.value, 1)
+
+        # Text >= 64 bytes is hashed
+        long_text = b"This is a longer text chunk that exceeds sixty-four bytes in total length for dedup."
+        rc = lib.cdb_dedup_compute_hash_normalized(
+            self.backend._db, 0, long_text, len(long_text), scratch, len(scratch), 64,
+            ctypes.byref(hash_out), ctypes.byref(norm_len), ctypes.byref(skipped)
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(skipped.value, 0)
+        self.assertTrue(any(b != 0 for b in hash_out))
+
 
 if __name__ == "__main__":
     unittest.main()

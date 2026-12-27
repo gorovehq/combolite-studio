@@ -267,6 +267,8 @@ class cdb_pager_config(Structure):
         ("free_cap", c_size_t),
         ("page_cache", POINTER(c_uint8)),
         ("page_cache_size", c_size_t),
+        ("extent_scratch", POINTER(c_uint8)),  # optional: multi-page extents (ADR-0007); NULL = off
+        ("extent_scratch_size", c_size_t),
     ]
 
 
@@ -295,6 +297,8 @@ class cdb_index(Structure):
         ("w", cdb_index_work),
         ("max_key", c_size_t),
         ("max_value", c_size_t),
+        ("domain_id", c_uint64),   # the enclave the index belongs to; 0 = public
+        ("db", c_void_p),
     ]
 
 
@@ -398,14 +402,17 @@ class cdb_db_config(Structure):
         ("vec_mem", c_size_t),     # host profile: a graph refresh's memory budget (spec 17.4); 0 = default
         ("accel_mem", c_uint64),   # host profile: device memory for accelerator mirrors (spec 18.8); 0 = its own
         ("accel_min_bytes", c_uint64),  # host profile: least bytes a request reads to go to the accelerator (spec 18.4); 0 = default
+        ("doc_compress", c_uint32),      # non-zero: compress document bodies (spec 15.3)
+        ("coord_work", c_void_p),        # coordinator slot memory (ADR-0013); NULL = the engine's own
+        ("coord_work_size", c_size_t),
     ]
 
 
 class cdb_db(Structure):
-    # Opaque, and at least cdb_db_struct_size() bytes (about 48 KB today):
+    # Opaque, and at least cdb_db_struct_size() bytes (about 144 KB today):
     # ComboliteLib checks, so the engine growing it can't overrun this
     _fields_ = [
-        ("_opaque", c_uint8 * 65536),
+        ("_opaque", c_uint8 * 196608),
     ]
 
 
@@ -743,7 +750,7 @@ class cdb_exec_row(Structure):
         ("right_record_data", POINTER(c_uint8)),
         ("right_record_len", c_size_t),
         ("n_fields", c_size_t),
-        ("fields", cdb_exec_field * 16),   # CDB_EXEC_MAX_FIELDS; last, as in cdb_exec.h
+        ("fields", cdb_exec_field * 32),   # CDB_EXEC_MAX_FIELDS; last, as in cdb_exec.h
     ]
 
 
@@ -785,7 +792,8 @@ class ComboliteLib:
         their sizes are taken as they are."""
         c = self.lib
         checks = [("cdb_db_config_size", cdb_db_config, "exact"), ("cdb_exec_row_size", cdb_exec_row, "exact"),
-                  ("cdb_db_struct_size", cdb_db, "fits"), ("cdb_exec_cursor_size", cdb_exec_cursor, "fits")]
+                  ("cdb_db_struct_size", cdb_db, "fits"), ("cdb_proc_vm_size", cdb_proc_vm, "fits"),
+                  ("cdb_exec_cursor_size", cdb_exec_cursor, "fits")]
         for fn_name, cls, how in checks:
             fn = getattr(c, fn_name, None)
             if fn is None:
@@ -916,6 +924,9 @@ class ComboliteLib:
         c.cdb_table_get.argtypes = [POINTER(cdb_db), c_uint64, c_uint64, c_void_p, c_size_t, POINTER(c_size_t)]
         c.cdb_table_get.restype = c_int
 
+        c.cdb_table_find.argtypes = [POINTER(cdb_db), c_uint64, c_void_p, c_size_t, POINTER(c_uint64), POINTER(c_int)]
+        c.cdb_table_find.restype = c_int
+
         c.cdb_table_insert.argtypes = [POINTER(cdb_db), c_uint64, c_void_p, c_size_t, POINTER(c_uint64)]
         c.cdb_table_insert.restype = c_int
 
@@ -1031,6 +1042,11 @@ class ComboliteLib:
 
         c.cdb_proc_exec.argtypes = [c_void_p, POINTER(c_uint8), c_size_t, POINTER(cdb_value)]
         c.cdb_proc_exec.restype = c_int
+        if not hasattr(c, "cdb_proc_vm_last_mutation_error"):
+            raise RuntimeError("this libcombolite is too old for the studio: it can't report a failed write "
+                               "(cdb_proc_vm_last_mutation_error)")
+        c.cdb_proc_vm_last_mutation_error.argtypes = [c_void_p]
+        c.cdb_proc_vm_last_mutation_error.restype = c_int
 
         c.cdb_exec_open.argtypes = [POINTER(cdb_exec_cursor), POINTER(cdb_db), POINTER(c_uint8), c_size_t, c_void_p, c_size_t, POINTER(c_uint8), c_size_t]
         c.cdb_exec_open.restype = c_int
@@ -1080,6 +1096,10 @@ class ComboliteLib:
 
         c.cdb_value_end_object.argtypes = [POINTER(cdb_value_writer)]
         c.cdb_value_end_object.restype = c_int
+        c.cdb_value_begin_array.argtypes = [POINTER(cdb_value_writer)]
+        c.cdb_value_begin_array.restype = c_int
+        c.cdb_value_end_array.argtypes = [POINTER(cdb_value_writer)]
+        c.cdb_value_end_array.restype = c_int
 
         c.cdb_value_read.argtypes = [POINTER(c_uint8), c_size_t, c_uint32, POINTER(cdb_value)]
         c.cdb_value_read.restype = c_int

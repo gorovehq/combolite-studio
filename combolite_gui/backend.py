@@ -54,6 +54,9 @@ class Result:
     total: int | None = None
     elapsed_ms: float = 0.0
     message: str = ""
+    # table_rows only: each row's identity, for table_update and table_delete.
+    # Not a column: a primary key can be composite or not the first column.
+    row_ids: list | None = None
 
 
 @dataclass
@@ -108,8 +111,8 @@ class Backend:
     def table_indexes(self, name: str) -> Result: self._todo("table_indexes")
     def table_rows(self, name: str, offset: int, limit: int, filter_text: str = "") -> Result: self._todo("table_rows")
     def table_insert(self, name: str, values: dict) -> object: self._todo("table_insert")        # -> new pk
-    def table_update(self, name: str, pk, column: str, value) -> None: self._todo("table_update")
-    def table_delete(self, name: str, pks: list) -> int: self._todo("table_delete")              # -> rows deleted
+    def table_update(self, name: str, row_id, column: str, value) -> None: self._todo("table_update")
+    def table_delete(self, name: str, row_ids: list) -> int: self._todo("table_delete")          # -> rows deleted
 
     # document pools
     def doc_list(self, pool: str, limit: int = 200) -> list[DocHit]: self._todo("doc_list")
@@ -896,15 +899,15 @@ class NativeBackend(Backend):
                 if v is None and col == cols[0]:
                     v = eid
                 row_vals.append(v)
-            all_rows.append(tuple(row_vals))
+            all_rows.append((eid, tuple(row_vals)))
 
         if filter_text:
             q = filter_text.lower()
-            all_rows = [r for r in all_rows if any(q in str(v).lower() for v in r if v is not None)]
+            all_rows = [r for r in all_rows if any(q in str(v).lower() for v in r[1] if v is not None)]
 
         paged = all_rows[offset:offset + limit]
         elapsed = (time.perf_counter() - t0) * 1000
-        return Result(cols, paged, len(all_rows), elapsed)
+        return Result(cols, [r for _, r in paged], len(all_rows), elapsed, row_ids=[e for e, _ in paged])
 
     def table_insert(self, name: str, values: dict) -> object:
         sid = self._find_store_id(name)
@@ -949,10 +952,12 @@ class NativeBackend(Backend):
         if s != self.b_types["CDB_OK"]:
             c.cdb_tx_abort(ct.byref(self._db))
             raise BackendError(f"Insert failed: {self.b_types['status_str'](self.clib, s)}")
-        c.cdb_tx_commit(ct.byref(self._db))
+        self._commit_row_change("Insert")
         return new_entry.value
 
-    def table_update(self, name: str, pk, column: str, value) -> None:
+    def table_update(self, name: str, row_id, column: str, value) -> None:
+        """Sets one column of a row. row_id is the engine's entry ID, as
+        table_rows (row_ids) and table_insert give it, not the primary key."""
         sid = self._find_store_id(name)
         schema = self.table_schema(name)
         col_info = next((r for r in schema.rows if r[0] == column), None)
@@ -988,24 +993,31 @@ class NativeBackend(Backend):
         chg_len = c.cdb_value_writer_len(ct.byref(w))
 
         c.cdb_tx_begin(ct.byref(self._db), self.b_types["CDB_DURABILITY_DEFAULT"])
-        s = c.cdb_table_update(ct.byref(self._db), sid, int(pk), chg_buf, chg_len)
+        s = c.cdb_table_update(ct.byref(self._db), sid, int(row_id), chg_buf, chg_len)
         if s != self.b_types["CDB_OK"]:
             c.cdb_tx_abort(ct.byref(self._db))
             raise BackendError(f"Update failed: {self.b_types['status_str'](self.clib, s)}")
-        c.cdb_tx_commit(ct.byref(self._db))
+        self._commit_row_change("Update")
 
-    def table_delete(self, name: str, pks: list) -> int:
+    def _commit_row_change(self, what: str) -> None:
+        s = self.clib.lib.cdb_tx_commit(self.ctypes.byref(self._db))
+        if s != self.b_types["CDB_OK"]:
+            raise BackendError(f"{what} failed: {self.b_types['status_str'](self.clib, s)}")
+
+    def table_delete(self, name: str, row_ids: list) -> int:
+        """Deletes the rows with these entry IDs (see table_update): all of
+        them, or none if one can't be deleted."""
         sid = self._find_store_id(name)
         c = self.clib.lib
         ct = self.ctypes
         c.cdb_tx_begin(ct.byref(self._db), self.b_types["CDB_DURABILITY_DEFAULT"])
-        deleted = 0
-        for pk in pks:
-            s = c.cdb_table_delete(ct.byref(self._db), sid, int(pk))
-            if s == self.b_types["CDB_OK"]:
-                deleted += 1
-        c.cdb_tx_commit(ct.byref(self._db))
-        return deleted
+        for row_id in row_ids:
+            s = c.cdb_table_delete(ct.byref(self._db), sid, int(row_id))
+            if s != self.b_types["CDB_OK"]:
+                c.cdb_tx_abort(ct.byref(self._db))
+                raise BackendError(f"Delete failed: {self.b_types['status_str'](self.clib, s)}")
+        self._commit_row_change("Delete")
+        return len(row_ids)
 
     # ---- documents
     def _parse_doc_id(self, doc_id: str) -> int:
@@ -1625,6 +1637,69 @@ class NativeBackend(Backend):
         if self._procs.pop(name, None) is None:
             raise BackendError(f"No procedure {name}")
 
+    @staticmethod
+    def _proc_buffer_size(source: bytes) -> int:
+        """Room to compile a statement: a string literal needs up to twice its
+        length again while it is compiled (the core facade's own rule)."""
+        return max(8192, 3 * len(source) + 1024)
+
+    # UPDATE or DELETE ... WHERE id = <value>, on text whose string contents
+    # and comments are masked.
+    _WHERE_ID = re.compile(
+        r"""\b(?:update|delete\s+from)\s+(?:table\s+)?(["']?)(\w+)\1(?=[\s;])"""
+        r"""[^;]*?\bwhere\s+(id\s*(?:=\s*)?(-?\w+|"[^"]*"|'[^']*'))""", re.I)
+
+    def _row_key_to_entry(self, text: str) -> str:
+        """In UPDATE and DELETE the engine reads WHERE id as its own entry ID,
+        not as a column. On a table with an id column that would change another
+        row than the one asked for, so the key is looked up here and the
+        statement names the entry instead."""
+        def mask(m):
+            t = m.group()
+            return t[0] + "x" * (len(t) - 2) + t[-1] if t[0] in "\"'" else " " * len(t)
+
+        masked = re.sub(r"""--[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", mask, text, flags=re.S)
+        out, at = [], 0
+        for m in self._WHERE_ID.finditer(masked):
+            table = text[m.start(2):m.end(2)]
+            try:
+                key = next((r for r in self.table_schema(table).rows if r[0].lower() == "id"), None)
+            except BackendError:
+                continue  # not a table
+            if key is None:
+                continue  # no such column: only the entry ID can be meant
+            if "PRIMARY" not in key[4]:
+                raise BackendError(f"id is not the primary key of {table}: name the row with WHERE ENTRY = <entry id>")
+            entry = self._entry_of_key(table, key[1], text[m.start(4):m.end(4)])
+            out += [text[at:m.start(3)], f"ENTRY = {entry}"]
+            at = m.end(3)
+        return "".join(out) + text[at:]
+
+    def _entry_of_key(self, table: str, col_type: str, literal: str) -> int:
+        """The entry ID of the row whose one-column primary key is literal."""
+        c, ct, ok = self.clib.lib, self.ctypes, self.b_types["CDB_OK"]
+        w = self.b_types["cdb_value_writer"]()
+        buf = ct.create_string_buffer(len(literal.encode("utf-8")) + 64)
+        c.cdb_value_writer_init(ct.byref(w), ct.cast(buf, ct.POINTER(ct.c_uint8)), len(buf),
+                                self.b_types["CDB_ORDER_LITTLE"], self.b_types["CDB_DECIMAL_COMPACT"])
+        c.cdb_value_begin_array(ct.byref(w))
+        if col_type == "INT" and re.fullmatch(r"-?[0-9]+", literal):
+            c.cdb_value_write_int(ct.byref(w), int(literal))
+        elif col_type == "TEXT" and literal[0] in "\"'" and "\\" not in literal:
+            s_bytes = literal[1:-1].encode("utf-8")
+            c.cdb_value_write_string(ct.byref(w), s_bytes, len(s_bytes))
+        else:
+            raise BackendError(f"Can't look up id = {literal} in {table}: name the row with WHERE ENTRY = <entry id>")
+        c.cdb_value_end_array(ct.byref(w))
+        entry, found = ct.c_uint64(), ct.c_int()
+        s = c.cdb_table_find(ct.byref(self._db), self._find_store_id(table), buf,
+                             c.cdb_value_writer_len(ct.byref(w)), ct.byref(entry), ct.byref(found))
+        if s != ok:
+            raise BackendError(f"Can't look up id = {literal} in {table}: {self.b_types['status_str'](self.clib, s)}")
+        if not found.value:
+            raise BackendError(f"No row with id = {literal} in {table}")
+        return entry.value
+
     def execute(self, text: str) -> Result:
         t0 = time.perf_counter()
         c = self.clib.lib
@@ -1719,6 +1794,7 @@ class NativeBackend(Backend):
             else:
                 normalized = re.sub(r"\bfrom\s+([A-Za-z0-9_]+)\b", r'FROM Scan("\1")', normalized, flags=re.I)
 
+        normalized = self._row_key_to_entry(normalized)
         q_bytes = normalized.strip().encode("utf-8")
         wire = ct.create_string_buffer(8192)
         wire_len = ct.c_size_t()
@@ -1738,10 +1814,11 @@ class NativeBackend(Backend):
             raise BackendError(f"CMBQL error at line {err.line}:{err.col}: {err_msg}")
 
         # Fallback to procedure/mutation compilation
-        bc = ct.create_string_buffer(8192)
+        bc_cap = self._proc_buffer_size(q_bytes)
+        bc = ct.create_string_buffer(bc_cap)
         bc_len = ct.c_size_t()
         s_proc_comp = c.cdb_compile_proc(q_bytes, len(q_bytes), cat_ptr,
-                                         ct.cast(bc, ct.POINTER(ct.c_uint8)), 8192,
+                                         ct.cast(bc, ct.POINTER(ct.c_uint8)), bc_cap,
                                          ct.byref(bc_len), ct.byref(err))
         if s_proc_comp == self.b_types["CDB_OK"]:
             vm = self.b_types["cdb_proc_vm"]()
@@ -1750,6 +1827,12 @@ class NativeBackend(Backend):
             s_exec = c.cdb_proc_exec(ct.byref(vm), ct.cast(bc, ct.POINTER(ct.c_uint8)), bc_len.value, ct.byref(ret_val))
             if s_exec != self.b_types["CDB_OK"]:
                 raise BackendError(f"Execution failed: {self.b_types['status_str'](self.clib, s_exec)}")
+            # A mutation refused for a logical reason (a duplicate key, an
+            # unknown column) is rolled back and the program goes on, so
+            # cdb_proc_exec returns CDB_OK: the VM records it instead.
+            s_mut = c.cdb_proc_vm_last_mutation_error(ct.byref(vm))
+            if s_mut != self.b_types["CDB_OK"]:
+                raise BackendError(f"Statement failed: {self.b_types['status_str'](self.clib, s_mut)}")
             elapsed = (time.perf_counter() - t0) * 1000
             ret_obj = self.b_types["decode_value"](ret_val, self.clib)
             return Result(["result"], [(ret_obj,)], 1, elapsed, message="Statement executed successfully")
@@ -1980,10 +2063,11 @@ class NativeBackend(Backend):
 
         if s_comp != self.b_types["CDB_OK"]:
             # Check proc compilation
-            bc = ct.create_string_buffer(8192)
+            bc_cap = self._proc_buffer_size(q_bytes)
+            bc = ct.create_string_buffer(bc_cap)
             bc_len = ct.c_size_t()
             s_proc = c.cdb_compile_proc(q_bytes, len(q_bytes), cat_ptr,
-                                        ct.cast(bc, ct.POINTER(ct.c_uint8)), 8192,
+                                        ct.cast(bc, ct.POINTER(ct.c_uint8)), bc_cap,
                                         ct.byref(bc_len), ct.byref(err))
             if s_proc == self.b_types["CDB_OK"]:
                 elapsed = (time.perf_counter() - t0) * 1000
@@ -2190,7 +2274,9 @@ class MockBackend(Backend):
         if filter_text:
             q = filter_text.lower()
             data = [row for row in data if any(q in str(v).lower() for v in row)]
-        return Result(self._TABLES[name][0], data[offset:offset + limit], len(data), (time.perf_counter() - t) * 1000)
+        page = data[offset:offset + limit]
+        return Result(self._TABLES[name][0], page, len(data), (time.perf_counter() - t) * 1000,
+                      row_ids=[r[0] for r in page])
 
     def table_insert(self, name, values):
         cols = self._TABLES[name][0]
@@ -2199,20 +2285,20 @@ class MockBackend(Backend):
         data.append(tuple(pk if c == "id" else values.get(c) for c in cols))
         return pk
 
-    def table_update(self, name, pk, column, value):
+    def table_update(self, name, row_id, column, value):
         cols = self._TABLES[name][0]
         if column == "id":
             raise BackendError("Primary keys are immutable")
         i = cols.index(column)
         data = self._table(name)
         for n, row in enumerate(data):
-            if row[0] == pk:
+            if row[0] == row_id:
                 data[n] = row[:i] + (value,) + row[i + 1:]
                 return
-        raise BackendError(f"Row {pk} no longer exists")
+        raise BackendError(f"Row {row_id} no longer exists")
 
-    def table_delete(self, name, pks):
-        drop = set(pks)
+    def table_delete(self, name, row_ids):
+        drop = set(row_ids)
         data = self._table(name)
         before = len(data)
         data[:] = [r for r in data if r[0] not in drop]

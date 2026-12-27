@@ -387,6 +387,96 @@ class TestNativeBackend(unittest.TestCase):
         self.assertEqual(skipped.value, 0)
         self.assertTrue(any(b != 0 for b in hash_out))
 
+    def _names(self):
+        return dict(r[:2] for r in self.backend.table_rows("people", 0, 50).rows)
+
+    def _people(self):
+        """Primary keys that are not the engine's entry IDs (1, 2, 3)."""
+        self.backend.create(self.db_path)
+        self.backend.execute("CREATE TABLE people (id INT PRIMARY KEY, name TEXT);")
+        for pk, name in ((3, "alice"), (1, "bob"), (2, "carol")):
+            self.backend.table_insert("people", {"id": pk, "name": name})
+        res = self.backend.table_rows("people", 0, 50)
+        self.assertEqual(len(res.row_ids), 3)
+        return {r[0]: i for r, i in zip(res.rows, res.row_ids)}
+
+    def test_14_row_edits_reach_the_selected_row(self):
+        ids = self._people()
+        self.backend.table_update("people", ids[1], "name", "BOB")
+        self.assertEqual(self._names(), {3: "alice", 1: "BOB", 2: "carol"})
+        self.assertEqual(self.backend.table_delete("people", [ids[3]]), 1)
+        self.assertEqual(self._names(), {1: "BOB", 2: "carol"})
+
+        # The IDs stay with their rows through a filter and paging.
+        res = self.backend.table_rows("people", 0, 50, filter_text="carol")
+        self.assertEqual((res.rows[0][0], res.row_ids), (2, [ids[2]]))
+        res = self.backend.table_rows("people", 1, 1)
+        self.assertEqual(res.row_ids, [ids[res.rows[0][0]]])
+
+        # A row that is gone: an error, and the others in the call stay.
+        with self.assertRaises(BackendError):
+            self.backend.table_delete("people", [ids[2], ids[3]])
+        self.assertEqual(self._names(), {1: "BOB", 2: "carol"})
+
+    def test_15_refused_writes_are_errors(self):
+        self._people()
+        for stmt in ('INSERT INTO TABLE "people" (nope) VALUES (1);',
+                     'INSERT INTO TABLE "people" (id, name) VALUES (1, "again");'):
+            with self.assertRaises(BackendError, msg=stmt):
+                self.backend.execute(stmt)
+        self.assertEqual(self._names(), {3: "alice", 1: "bob", 2: "carol"})
+        self.backend.execute('INSERT INTO TABLE "people" (id, name) VALUES (4, "dave");')
+        self.assertEqual(self._names()[4], "dave")
+
+    def test_16_long_statement_is_written_whole(self):
+        self._people()
+        name = "n" * 700
+        self.backend.execute(f'INSERT INTO TABLE "people" (id, name) VALUES (5, "{name}");')
+        self.assertEqual(self._names()[5], name)
+
+    def test_17_where_id_is_the_primary_key(self):
+        self._people()
+        self.backend.execute("DELETE FROM people WHERE id = 3")
+        self.assertEqual(self._names(), {1: "bob", 2: "carol"})
+        # UPDATE too; text in strings and comments is left alone.
+        ids = {r[0]: i for r, i in zip(*(lambda t: (t.rows, t.row_ids))(self.backend.table_rows("people", 0, 50)))}
+        self.assertEqual(
+            self.backend._row_key_to_entry('UPDATE "people" SET "where id = 2;" WHERE id = 1; -- where id = 2'),
+            f'UPDATE "people" SET "where id = 2;" WHERE ENTRY = {ids[1]}; -- where id = 2')
+        for stmt in ("DELETE FROM people WHERE id = 3",       # gone
+                     "DELETE FROM people WHERE id = 'x'",     # not this column's type
+                     "DELETE FROM people WHERE id = 1 OR id = 2"):
+            with self.assertRaises(BackendError, msg=stmt):
+                self.backend.execute(stmt)
+        self.assertEqual(self._names(), {1: "bob", 2: "carol"})
+        # The entry ID can still be named, and reaches that entry.
+        self.backend.execute(f"DELETE FROM people WHERE ENTRY = {ids[2]}")
+        self.assertEqual(self._names(), {1: "bob"})
+
+    def test_18_where_id_with_a_text_key(self):
+        self.backend.create(self.db_path)
+        self.backend.execute("CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT);")
+        for pk in ("b", "a"):
+            self.backend.table_insert("tags", {"id": pk, "name": pk * 2})
+        self.backend.execute('DELETE FROM tags WHERE id = "a"')
+        self.assertEqual([r[0] for r in self.backend.table_rows("tags", 0, 50).rows], ["b"])
+
+    def test_19_insert_reports_a_failed_commit(self):
+        self._people()
+        lib = self.backend.clib.lib
+        real = lib.cdb_tx_commit
+
+        def refuse(db):
+            lib.cdb_tx_abort(db)
+            return -17  # CDB_E_COLLISION
+        lib.cdb_tx_commit = refuse
+        try:
+            with self.assertRaises(BackendError):
+                self.backend.table_insert("people", {"id": 9, "name": "zed"})
+        finally:
+            lib.cdb_tx_commit = real
+        self.assertNotIn(9, self._names())
+
 
 if __name__ == "__main__":
     unittest.main()

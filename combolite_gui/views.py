@@ -32,9 +32,10 @@ EDIT_FAILED = object()
 class RowItem(GObject.Object):
     __gtype_name__ = "CmbRowItem"
 
-    def __init__(self, values):
+    def __init__(self, values, row_id=None):
         super().__init__()
         self.values = values
+        self.row_id = row_id  # Result.row_ids: what table edits act on
 
 
 def fmt(v):
@@ -100,7 +101,7 @@ def _is_numeric(rows, i):
 
 class ResultGrid(Gtk.ScrolledWindow):
     """Result -> Gtk.ColumnView. With on_edit, cells become Gtk.EditableLabel
-    (double-click / Enter to edit). on_edit(row_values, col, text) returns the new
+    (double-click / Enter to edit). on_edit(row_id, col, text) returns the new
     typed value, or EDIT_FAILED to revert."""
 
     def __init__(self, on_edit=None):
@@ -149,7 +150,7 @@ class ResultGrid(Gtk.ScrolledWindow):
         text = w.get_text()
         if text == fmt(old):
             return
-        new = self.on_edit(item.values, i, text)
+        new = self.on_edit(item.row_id, i, text)
         if new is EDIT_FAILED:
             w.set_text(fmt(old))
             return
@@ -169,11 +170,15 @@ class ResultGrid(Gtk.ScrolledWindow):
             c = Gtk.ColumnViewColumn(title=name, resizable=True, expand=(i == len(res.columns) - 1),
                                      factory=self._factory(i, _is_numeric(res.rows, i), i in editable_cols))
             self.view.append_column(c)
-        self.model.splice(0, 0, [RowItem(r) for r in res.rows])
+        self.model.splice(0, 0, [RowItem(r, i) for r, i in zip(res.rows, res.row_ids or [None] * len(res.rows))])
 
     def selected_rows(self):
         sel = self.view.get_model().get_selection()
         return [self.model.get_item(sel.get_nth(k)).values for k in range(sel.get_size())]
+
+    def selected_row_ids(self):
+        sel = self.view.get_model().get_selection()
+        return [self.model.get_item(sel.get_nth(k)).row_id for k in range(sel.get_size())]
 
 
 class StoreView(Gtk.Box):
@@ -282,16 +287,16 @@ class TableView(StoreView):
             self.prev.set_sensitive(self.offset > 0)
             self.next.set_sensitive(self.offset + self.PAGE < total)
 
-    def _edit(self, values, i, text):
+    def _edit(self, row_id, i, text):
         col = self.cols[i] if i < len(self.cols) else str(i)
         try:
             v = coerce(text, self.types[i] if i < len(self.types) else "TEXT")
         except ValueError as e:
             self.toast(f"{col}: {e}")
             return EDIT_FAILED
-        if not self.mutate(self.backend.table_update, self.store.name, values[0], col, v):
+        if not self.mutate(self.backend.table_update, self.store.name, row_id, col, v):
             return EDIT_FAILED
-        self.toast(f"Updated {col} on row {values[0]}")
+        self.toast(f"Updated {col}")
         return v
 
     def _insert(self):
@@ -311,19 +316,18 @@ class TableView(StoreView):
             self.reload()
 
     def _delete(self):
-        rows = self.grid.selected_rows()
-        if not rows:
+        ids = self.grid.selected_row_ids()
+        if not ids:
             self.toast("Select rows first (Ctrl/Shift-click for several)")
             return
-        pks = [r[0] for r in rows]
 
         def go():
-            n = self.call(self.backend.table_delete, self.store.name, pks)
+            n = self.call(self.backend.table_delete, self.store.name, ids)
             if n is not None:
                 self.toast(f"Deleted {n} row{'s' if n != 1 else ''}")
                 self.reload()
 
-        confirm(self.win, f"Delete {len(pks)} row{'s' if len(pks) != 1 else ''}?",
+        confirm(self.win, f"Delete {len(ids)} row{'s' if len(ids) != 1 else ''}?",
                 f"From {self.store.name}. Link delete rules apply. This can't be undone.", "Delete", go)
 
 

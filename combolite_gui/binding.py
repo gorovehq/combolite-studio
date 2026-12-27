@@ -817,7 +817,8 @@ class ComboliteLib:
         their sizes are taken as they are."""
         c = self.lib
         checks = [("cdb_db_config_size", cdb_db_config, "exact"), ("cdb_exec_row_size", cdb_exec_row, "exact"),
-                  ("cdb_db_struct_size", cdb_db, "fits"), ("cdb_exec_cursor_size", cdb_exec_cursor, "fits")]
+                  ("cdb_db_struct_size", cdb_db, "fits"), ("cdb_proc_vm_size", cdb_proc_vm, "fits"),
+                  ("cdb_exec_cursor_size", cdb_exec_cursor, "fits")]
         for fn_name, cls, how in checks:
             fn = getattr(c, fn_name, None)
             if fn is None:
@@ -948,6 +949,9 @@ class ComboliteLib:
         c.cdb_table_get.argtypes = [POINTER(cdb_db), c_uint64, c_uint64, c_void_p, c_size_t, POINTER(c_size_t)]
         c.cdb_table_get.restype = c_int
 
+        c.cdb_table_find.argtypes = [POINTER(cdb_db), c_uint64, c_void_p, c_size_t, POINTER(c_uint64), POINTER(c_int)]
+        c.cdb_table_find.restype = c_int
+
         c.cdb_table_insert.argtypes = [POINTER(cdb_db), c_uint64, c_void_p, c_size_t, POINTER(c_uint64)]
         c.cdb_table_insert.restype = c_int
 
@@ -1063,6 +1067,11 @@ class ComboliteLib:
 
         c.cdb_proc_exec.argtypes = [c_void_p, POINTER(c_uint8), c_size_t, POINTER(cdb_value)]
         c.cdb_proc_exec.restype = c_int
+        if not hasattr(c, "cdb_proc_vm_last_mutation_error"):
+            raise RuntimeError("this libcombolite is too old for the studio: it can't report a failed write "
+                               "(cdb_proc_vm_last_mutation_error)")
+        c.cdb_proc_vm_last_mutation_error.argtypes = [c_void_p]
+        c.cdb_proc_vm_last_mutation_error.restype = c_int
 
         c.cdb_exec_open.argtypes = [POINTER(cdb_exec_cursor), POINTER(cdb_db), POINTER(c_uint8), c_size_t, c_void_p, c_size_t, POINTER(c_uint8), c_size_t]
         c.cdb_exec_open.restype = c_int
@@ -1112,6 +1121,10 @@ class ComboliteLib:
 
         c.cdb_value_end_object.argtypes = [POINTER(cdb_value_writer)]
         c.cdb_value_end_object.restype = c_int
+        c.cdb_value_begin_array.argtypes = [POINTER(cdb_value_writer)]
+        c.cdb_value_begin_array.restype = c_int
+        c.cdb_value_end_array.argtypes = [POINTER(cdb_value_writer)]
+        c.cdb_value_end_array.restype = c_int
 
         c.cdb_value_read.argtypes = [POINTER(c_uint8), c_size_t, c_uint32, POINTER(cdb_value)]
         c.cdb_value_read.restype = c_int

@@ -246,6 +246,26 @@ class ForceLayout:
         return moving
 
 
+# ---------------------------------------------------------------- scores
+# One hue from near the background (nothing) to far from it (strongest), so the
+# order survives colour blindness and print; two hues where the sign matters.
+_BLUE = [hex_rgb(h) for h in ("#0f4a96", "#1b64be", "#257de0", "#519ced", "#84b9f3", "#b6d5f8")]
+_FALL, _RISE = {True: hex_rgb("#519ced"), False: hex_rgb("#2370cd")}, {True: hex_rgb("#eb6263"), False: hex_rgb("#ec4647")}
+_MID = {True: hex_rgb("#6a6a6a"), False: hex_rgb("#b8b8b8")}
+
+
+def score_rgb(score, dark, color_by="strength"):
+    """Colour of a score from -1 to 1 on a dark or light background."""
+    t = min(1.0, abs(score))
+    if color_by == "direction":
+        stops = [_MID[dark], (_RISE if score > 0 else _FALL)[dark]]
+    else:
+        stops = _BLUE if dark else _BLUE[::-1]
+    x = t * (len(stops) - 1)
+    i = min(int(x), len(stops) - 2)
+    return tuple(a + (b - a) * (x - i) for a, b in zip(stops[i], stops[i + 1]))
+
+
 # ---------------------------------------------------------------- canvas
 class GraphCanvas(Gtk.DrawingArea):
     DEPTH = 420.0     # world units between the farthest and nearest node at full 3D
@@ -282,6 +302,10 @@ class GraphCanvas(Gtk.DrawingArea):
         self.blend = self.blend_to = 0.0   # 0 = flat 2D, 1 = full 3D
         self.yaw, self.pitch = -0.6, 0.32
         self._anim = None
+        self.color_by = None    # "strength" or "direction": colour nodes by their "score" (-1..1)
+        self.score_fade = 0.1   # opacity of score 0
+        self.pinned_labels = []  # node indexes that always show their label
+        self._dark = True
         self.set_draw_func(self._draw)
 
         drag = Gtk.GestureDrag()
@@ -456,8 +480,16 @@ class GraphCanvas(Gtk.DrawingArea):
                 best, key = i, (-z, d2)
         return best
 
+    def set_scores(self, color_by, fade, pinned_labels=()):
+        """Colours nodes by their "score" instead of by path strength, whatever is
+        selected. A node without a score keeps its own colour."""
+        self.color_by, self.score_fade, self.pinned_labels = color_by, fade, list(pinned_labels)
+        self._update_heat()
+
     def _update_heat(self):
         src = self.sel if self.sel is not None else self._drag_src
+        if self.color_by:
+            src = None
         if src is None or src >= len(self.nodes):
             self.heat, self.heat_src, self.heat_edges = None, None, set()
         else:
@@ -477,6 +509,11 @@ class GraphCanvas(Gtk.DrawingArea):
         return (h[2], h[1]) if h and i != self.heat_src else None
 
     def _node_rgb(self, i, base):
+        if self.color_by:
+            score = self.nodes[i].get("score")
+            if score is None:
+                return base, 0.55
+            return score_rgb(score, self._dark, self.color_by), self.score_fade + (1 - self.score_fade) * min(1.0, abs(score))
         if self.heat is None:
             return base, 1.0
         h = self.heat.get(i)
@@ -611,7 +648,7 @@ class GraphCanvas(Gtk.DrawingArea):
         if self._need_fit and self.nodes:
             self.fit_view(w, h)
         fg = self.get_color()
-        dark = (fg.red + fg.green + fg.blue) / 3 > 0.5
+        dark = self._dark = (fg.red + fg.green + fg.blue) / 3 > 0.5
         b = self.blend
         cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.06 * (1 - 0.7 * b))
         for gx in range(14, w, 28):
@@ -700,20 +737,24 @@ class GraphCanvas(Gtk.DrawingArea):
                     self._arrow(cr, S[a], S[c], self.nodes[c]["r"] * P[c][2])
                 cr.stroke()
 
-        # nodes, back to front
-        for i in sorted(range(len(self.nodes)), key=lambda i: P[i][3]):
+        # nodes, back to front; scored ones with the strongest on top
+        for i in sorted(range(len(self.nodes)), key=lambda i: (P[i][3], abs(self.nodes[i].get("score") or 0))):
             n = self.nodes[i]
             sx, sy, k, _z = P[i]
             if sx < -30 or sy < -30 or sx > w + 30 or sy > h + 30:
                 continue
             d = depth(i)
-            a = (1.0 if (near is None or i in near or self.heat is not None) else 0.22) * fade(d)
+            a = (1.0 if (near is None or i in near or self.heat is not None or self.color_by) else 0.22) * fade(d)
             r = n["r"] * k
-            if b > 0.02 and d > 0.7:
+            if b > 0.02 and d > 0.7 and not self.color_by:
                 cr.set_source_rgba(*n["color"], 0.16 * b * (d - 0.7) / 0.3)
                 cr.arc(sx, sy, r * 2.2, 0, 2 * math.pi)
                 cr.fill()
             col, hm = self._node_rgb(i, n["color"])
+            if self.color_by and abs(n.get("score") or 0) > 0:      # keep overlapping dots apart
+                cr.set_source_rgb(*((0.13, 0.13, 0.15) if dark else (0.98, 0.98, 0.98)))
+                cr.arc(sx, sy, r + min(2, r / 3), 0, 2 * math.pi)
+                cr.fill()
             cr.set_source_rgba(*col, a * hm)
             cr.arc(sx, sy, r, 0, 2 * math.pi)
             cr.fill()
@@ -731,6 +772,10 @@ class GraphCanvas(Gtk.DrawingArea):
         if self.hover is not None and self.hover not in labels:
             labels.append(self.hover)
         labels = list(dict.fromkeys(labels))
+        taken = []
+        for i in self.pinned_labels:
+            if i not in labels and i != focus:
+                self._label(cr, self.nodes[i]["label"], *S[i], fg, dark, False, taken, w)
         if focus is not None:
             if focus in labels:
                 labels.remove(focus)
@@ -748,9 +793,21 @@ class GraphCanvas(Gtk.DrawingArea):
         cr.line_to(tx - 8 * math.cos(ang + 0.4), ty - 8 * math.sin(ang + 0.4))
 
     @staticmethod
-    def _label(cr, text, x, y, fg, dark, strong):
+    def _label(cr, text, x, y, fg, dark, strong, taken=None, width=None):
+        """With taken, the label moves to a free place beside the node, or is left out."""
         ext = cr.text_extents(text)
         bx, by, pad = x + 10, y - 8, 4
+        if taken is not None:
+            tw, th = ext.x_advance + 2 * pad, ext.height + 2 * pad + 1
+            left = x - 10 - ext.x_advance
+            for bx, by in ((bx, by), (left, by), (bx, y + 18), (left, y + 18), (bx, y - 26), (left, y - 26)):
+                box = (bx - pad, by - ext.height - pad, bx - pad + tw, by - ext.height - pad + th)
+                if box[0] >= 0 and box[2] <= width and all(
+                        box[2] < t[0] or t[2] < box[0] or box[3] < t[1] or t[3] < box[1] for t in taken):
+                    taken.append(box)
+                    break
+            else:
+                return
         cr.set_source_rgba(*((0.09, 0.09, 0.1) if dark else (1, 1, 1)), 0.9)
         cr.rectangle(bx - pad, by - ext.height - pad, ext.x_advance + 2 * pad, ext.height + 2 * pad + 1)
         cr.fill()
@@ -834,6 +891,39 @@ class GraphPanel(Gtk.Overlay):
         self.add_overlay(self.legend)
         self.canvas.on_heat = self._heat_changed
 
+    def use_scores(self, note):
+        """Swaps the path-strength legend for the one of canvas.set_scores()."""
+        while (c := self.legend.get_first_child()):
+            self.legend.remove(c)
+        self.legend.append(Gtk.Label(label="EFFECT STRENGTH", css_classes=["stat-label"],
+                                     tooltip_text="Change divided by the metric's normal variation (log scale)"))
+        self.score_bar = Gtk.DrawingArea(content_width=300, content_height=30, valign=Gtk.Align.CENTER)
+        self.score_bar.set_draw_func(self._draw_scores)
+        self.legend.append(self.score_bar)
+        self.legend.append(Gtk.Label(label=note, css_classes=["caption", "dim-label"], hexpand=True, xalign=1,
+                                     ellipsize=Pango.EllipsizeMode.END))
+        self.canvas.on_heat = None
+
+    def _draw_scores(self, area, cr, w, h):
+        fg = area.get_color()
+        dark = (fg.red + fg.green + fg.blue) / 3 > 0.5
+        signed = self.canvas.color_by == "direction"
+        lo, fade = (-1.0 if signed else 0.0), self.canvas.score_fade
+        for x in range(w):
+            t = lo + (1 - lo) * x / max(1, w - 1)
+            cr.set_source_rgba(*score_rgb(t, dark, self.canvas.color_by or "strength"), fade + (1 - fade) * abs(t))
+            cr.rectangle(x, 0, 1, 8)
+            cr.fill()
+        ticks = ((-1.0, "fell 12×"), (0.0, "normal"), (1.0, "rose 12×")) if signed else (
+            (0.0, "≤3×"), (0.5, "6×"), (1.0, "≥12× normal"))
+        cr.select_font_face("monospace")
+        cr.set_font_size(10)
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.65)
+        for t, label in ticks:
+            x, adv = (t - lo) / (1 - lo) * w, cr.text_extents(label).x_advance
+            cr.move_to(min(max(0, x - adv / 2), w - adv), 24)
+            cr.show_text(label)
+
     def _labels(self, on):
         self.canvas.show_labels = on
         self.canvas.queue_draw()
@@ -849,7 +939,7 @@ class GraphPanel(Gtk.Overlay):
         elif kind == "node" and self.canvas.heat and idx not in self.canvas.heat:
             rows.append(("path strength", "unreachable in 6 hops"))
         elif kind == "edge" and self.canvas.edge_s:
-            rows.append(("strength", f"{self.canvas.edge_s[idx]:.2f}"))
+            rows.append(("intensity" if self.canvas.color_by else "strength", f"{self.canvas.edge_s[idx]:.2f}"))
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
         box.append(Gtk.Label(label=title, xalign=0, css_classes=["heading", "mono"]))
         grid = Gtk.Grid(column_spacing=14, row_spacing=2)

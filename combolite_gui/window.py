@@ -6,8 +6,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
-from .backend import MODEL_INFO, Model
+from . import netsample
+from .backend import MODEL_INFO, BackendError, Model
 from .console import ConsoleView
+from .effects_view import EffectsView
 from .views import (DocumentView, LinksView, OverviewView, TableView,
                     TimeSeriesView, VectorView, short)
 
@@ -60,6 +62,7 @@ class MainWindow(Adw.ApplicationWindow):
         db = Gio.Menu()
         db.append("New Database…", "win.new")
         db.append("Open Database…", "win.open")
+        db.append("New Sample Network Database…", "win.new-network")
         db.append("Close Database", "win.close-db")
         menu.append_section(None, db)
         tools = Gio.Menu()
@@ -100,6 +103,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.console = ConsoleView(self.toast)
         self.console.backend = self.backend
         self.stack.add_named(self.console, "console")
+        self.effects = EffectsView(self.toast, self._stores_changed)
+        self.stack.add_named(self.effects, "effects")
         self.views = {
             Model.TABLE: TableView(self.toast),
             Model.DOCUMENT: DocumentView(self.toast),
@@ -142,6 +147,7 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self.sidebar_list.append(SidebarRow("general", "overview", "Overview", "user-home-symbolic"))
         self.sidebar_list.append(SidebarRow("general", "console", "Query Console", "utilities-terminal-symbolic"))
+        self.sidebar_list.append(SidebarRow("general", "effects", "Command Effects", "network-wired-symbolic"))
         stores = self._call(self.backend.list_stores) or []
         for m in Model:
             for s in sorted((s for s in stores if s.model == m), key=lambda s: s.name):
@@ -167,6 +173,9 @@ class MainWindow(Adw.ApplicationWindow):
         elif row.kind == "console":
             self._show("console", "Query Console", "CMBQL")
             self.console.grab_focus()
+        elif row.kind == "effects":
+            self._show("effects", "Command Effects", "what followed each command")
+            self.effects.load(self.backend)
         else:
             s = row.store
             self.views[s.model].load(self.backend, s)
@@ -213,6 +222,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.st_meta.set_text(" · ".join(str(info[k]) for k in ("Size", "Page size", "Format") if k in info))
         self.sidebar_list.select_row(self.sidebar_list.get_row_at_index(0))
 
+    def _stores_changed(self):
+        """Lists new stores without leaving the current page."""
+        kind = self.current.kind if self.current else "overview"
+        self.effects.keep_result = True
+        self._rebuild_sidebar()
+        self._select_kind(kind)
+        self.effects.keep_result = False
+
     def open_database(self, path, create=False):
         if self.backend.is_open:
             self._call(self.backend.close)
@@ -229,6 +246,7 @@ class MainWindow(Adw.ApplicationWindow):
             ("open", self._on_open, ["<primary>o"]),
             ("new", self._on_new, ["<primary>n"]),
             ("demo", lambda *_: self.open_database(":demo:/gutenfree.cmb"), []),
+            ("new-network", self._on_new_network, []),
             ("close-db", self._on_close, ["<primary>w"]),
             ("refresh", self._on_refresh, ["F5", "<primary>r"]),
             ("run-query", lambda *_: self.console.run(), ["<primary>Return"]),
@@ -269,13 +287,29 @@ class MainWindow(Adw.ApplicationWindow):
         dlg = Gtk.FileDialog(title="New Database", initial_name="untitled.cmb", filters=self._filters())
         dlg.save(self, None, lambda d, res: self._finish(d.save_finish, res, True))
 
-    def _finish(self, finish, res, create):
+    def _on_new_network(self, *_):
+        dlg = Gtk.FileDialog(title="New Sample Network Database", initial_name="network-changes.cdbarch", filters=self._filters())
+        dlg.save(self, None, lambda d, res: self._finish(d.save_finish, res, True, self._fill_network))
+
+    def _fill_network(self):
+        try:
+            if self.backend.list_stores():
+                raise BackendError("That database already holds stores. Choose a new file")
+            netsample.build(self.backend)
+        except (BackendError, NotImplementedError) as e:
+            self.toast(f"The sample was not created: {e}")
+        self._sync_state()
+        self._select_kind("effects")
+
+    def _finish(self, finish, res, create, then=None):
         try:
             f = finish(res)
         except GLib.Error:
             return  # cancelled
         if f:
             self.open_database(f.get_path(), create)
+            if then and self.backend.is_open:
+                then()
 
     def _on_close(self, *_):
         self._call(self.backend.close)
@@ -300,6 +334,8 @@ class MainWindow(Adw.ApplicationWindow):
             return
         if row.kind == "overview":
             self.overview.load(self.backend)
+        elif row.kind == "effects":
+            self.effects.load(self.backend)
         elif row.kind == "store":
             self.views[row.store.model].reload()
         self.toast("Refreshed")

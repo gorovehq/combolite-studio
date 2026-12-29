@@ -111,6 +111,7 @@ class Backend:
     def table_indexes(self, name: str) -> Result: self._todo("table_indexes")
     def table_rows(self, name: str, offset: int, limit: int, filter_text: str = "") -> Result: self._todo("table_rows")
     def table_insert(self, name: str, values: dict) -> object: self._todo("table_insert")        # -> new pk
+    def table_insert_many(self, name: str, rows: list[dict]) -> list: self._todo("table_insert_many")  # -> entry IDs
     def table_update(self, name: str, row_id, column: str, value) -> None: self._todo("table_update")
     def table_delete(self, name: str, row_ids: list) -> int: self._todo("table_delete")          # -> rows deleted
 
@@ -129,13 +130,16 @@ class Backend:
     def vector_graph(self, coll: str, limit: int = 220) -> VectorGraph: self._todo("vector_graph")
     def vector_get(self, coll: str, vec_id: str) -> list[float]: self._todo("vector_get")
     def vector_put(self, coll: str, vec_id: str, vec: list[float]) -> None: self._todo("vector_put")
+    def vector_insert_many(self, coll: str, vecs: list, source: str, source_ids: list) -> list: self._todo("vector_insert_many")
     def vector_delete(self, coll: str, vec_id: str) -> None: self._todo("vector_delete")
     def vector_source_label(self, coll: str, vec_id: str) -> str: return ""   # what the vector points to
 
     # links
     def link_edges(self, name: str, limit: int | None = 500) -> Result: self._todo("link_edges")       # columns: source, target, ...
     def link_add(self, name: str, source: str, target: str, weight: float = 1.0) -> None: self._todo("link_add")
+    def link_add_many(self, name: str, links: list[tuple]) -> None: self._todo("link_add_many")
     def link_delete(self, name: str, pairs: list[tuple[str, str]]) -> int: self._todo("link_delete")
+    def drop_store(self, name: str) -> None: self._todo("drop_store")
 
     # time series
     def ts_series_list(self, name: str) -> list[str]: return []
@@ -966,50 +970,74 @@ class NativeBackend(Backend):
         return Result(cols, [r for _, r in paged], len(all_rows), elapsed, row_ids=[e for e, _ in paged])
 
     def table_insert(self, name: str, values: dict) -> object:
+        return self.table_insert_many(name, [values])[0]
+
+    # Rows, vectors or links per transaction when many are written. Larger
+    # ones are slower: 1,000 took under half the time of 5,000 per row.
+    WRITE_BATCH = 1000
+
+    def _write_batches(self, what: str, items: list, write_one) -> list:
+        """write_one(item) for each item, WRITE_BATCH to a transaction. If one
+        fails its batch is undone; batches before it stay."""
+        c, db = self.clib.lib, self.ctypes.byref(self._db)
+        out = []
+        for at in range(0, len(items), self.WRITE_BATCH):
+            s = c.cdb_tx_begin(db, self.b_types["CDB_DURABILITY_DEFAULT"])
+            if s != self.b_types["CDB_OK"]:
+                raise BackendError(f"{what} failed: {self.b_types['status_str'](self.clib, s)}")
+            try:
+                out += [write_one(x) for x in items[at:at + self.WRITE_BATCH]]
+            except Exception:
+                c.cdb_tx_abort(db)
+                raise
+            self._commit_row_change(what)
+        return out
+
+    def _check(self, what: str, status: int) -> None:
+        if status != self.b_types["CDB_OK"]:
+            raise BackendError(f"{what} failed: {self.b_types['status_str'](self.clib, status)}")
+
+    def table_insert_many(self, name: str, rows: list[dict]) -> list:
+        """Inserts the rows; returns their entry IDs, in order."""
         sid = self._find_store_id(name)
         c = self.clib.lib
         ct = self.ctypes
 
-        schema = self.table_schema(name)
-        fields = []
-        for r in schema.rows:
-            cname = r[0]
-            val = values.get(cname)
-            if val is not None:
-                fid = ct.c_uint64()
-                cn_b = cname.encode("utf-8")
-                c.cdb_table_column_id(ct.byref(self._db), sid, cn_b, len(cn_b), ct.byref(fid))
-                fields.append((fid.value, r[1], val))
-
-        fields.sort(key=lambda item: item[0])
-
-        w = self.b_types["cdb_value_writer"]()
+        columns = []  # (field ID, name, type), by field ID as the encoding needs
+        for r in self.table_schema(name).rows:
+            fid = ct.c_uint64()
+            cn_b = r[0].encode("utf-8")
+            self._check("Insert", c.cdb_table_column_id(ct.byref(self._db), sid, cn_b, len(cn_b), ct.byref(fid)))
+            columns.append((fid.value, r[0], r[1]))
+        columns.sort()
         row_buf = ct.create_string_buffer(65536)
-        c.cdb_value_writer_init(ct.byref(w), ct.cast(row_buf, ct.POINTER(ct.c_uint8)), 65536,
-                                self.b_types["CDB_ORDER_LITTLE"], self.b_types["CDB_DECIMAL_COMPACT"])
-        c.cdb_value_begin_object(ct.byref(w))
-        for fid, col_type, val in fields:
-            c.cdb_value_field(ct.byref(w), fid)
-            if col_type == "INT":
-                c.cdb_value_write_int(ct.byref(w), int(val))
-            elif col_type == "REAL":
-                c.cdb_value_write_f64(ct.byref(w), float(val))
-            elif col_type == "BOOL":
-                c.cdb_value_write_bool(ct.byref(w), 1 if val else 0)
-            else:
-                s_bytes = str(val).encode("utf-8")
-                c.cdb_value_write_string(ct.byref(w), s_bytes, len(s_bytes))
-        c.cdb_value_end_object(ct.byref(w))
-        row_len = c.cdb_value_writer_len(ct.byref(w))
 
-        c.cdb_tx_begin(ct.byref(self._db), self.b_types["CDB_DURABILITY_DEFAULT"])
-        new_entry = ct.c_uint64()
-        s = c.cdb_table_insert(ct.byref(self._db), sid, row_buf, row_len, ct.byref(new_entry))
-        if s != self.b_types["CDB_OK"]:
-            c.cdb_tx_abort(ct.byref(self._db))
-            raise BackendError(f"Insert failed: {self.b_types['status_str'](self.clib, s)}")
-        self._commit_row_change("Insert")
-        return new_entry.value
+        def insert(values):
+            w = self.b_types["cdb_value_writer"]()
+            c.cdb_value_writer_init(ct.byref(w), ct.cast(row_buf, ct.POINTER(ct.c_uint8)), 65536,
+                                    self.b_types["CDB_ORDER_LITTLE"], self.b_types["CDB_DECIMAL_COMPACT"])
+            c.cdb_value_begin_object(ct.byref(w))
+            for fid, cname, col_type in columns:
+                val = values.get(cname)
+                if val is None:
+                    continue
+                c.cdb_value_field(ct.byref(w), fid)
+                if col_type == "INT":
+                    c.cdb_value_write_int(ct.byref(w), int(val))
+                elif col_type == "REAL":
+                    c.cdb_value_write_f64(ct.byref(w), float(val))
+                elif col_type == "BOOL":
+                    c.cdb_value_write_bool(ct.byref(w), 1 if val else 0)
+                else:
+                    s_bytes = str(val).encode("utf-8")
+                    c.cdb_value_write_string(ct.byref(w), s_bytes, len(s_bytes))
+            c.cdb_value_end_object(ct.byref(w))
+            new_entry = ct.c_uint64()
+            self._check("Insert", c.cdb_table_insert(ct.byref(self._db), sid, row_buf,
+                                                     c.cdb_value_writer_len(ct.byref(w)), ct.byref(new_entry)))
+            return new_entry.value
+
+        return self._write_batches("Insert", rows, insert)
 
     def table_update(self, name: str, row_id, column: str, value) -> None:
         """Sets one column of a row. row_id is the engine's entry ID, as
@@ -1395,6 +1423,31 @@ class NativeBackend(Backend):
         c.cdb_tx_commit(ct.byref(self._db))
         self._vec_count_cache.pop(sid, None)
 
+    def vector_insert_many(self, coll: str, vecs: list, source: str, source_ids: list) -> list:
+        """Inserts vectors, each computed from the entry of the store source with
+        the ID beside it; returns their entry IDs, in order."""
+        sid, src = self._find_store_id(coll), self._find_store_id(source)
+        c = self.clib.lib
+        ct = self.ctypes
+
+        def insert(item):
+            vec, src_id = item
+            cap = 4 * len(vec) + 64
+            v_buf = ct.create_string_buffer(cap)
+            w = self.b_types["cdb_value_writer"]()
+            c.cdb_value_writer_init(ct.byref(w), ct.cast(v_buf, ct.POINTER(ct.c_uint8)), cap,
+                                    self.b_types["CDB_ORDER_LITTLE"], self.b_types["CDB_DECIMAL_COMPACT"])
+            arr = (ct.c_float * len(vec))(*vec)
+            c.cdb_value_write_vector(ct.byref(w), self.b_types["CDB_VEC_F32"], len(vec), ct.cast(arr, ct.c_void_p))
+            new_eid = ct.c_uint64()
+            self._check("Vector insert", c.cdb_vec_insert(ct.byref(self._db), sid, v_buf, c.cdb_value_writer_len(ct.byref(w)),
+                                                          src, src_id, ct.byref(new_eid)))
+            return new_eid.value
+
+        out = self._write_batches("Vector insert", list(zip(vecs, source_ids, strict=True)), insert)
+        self._vec_count_cache.pop(sid, None)
+        return out
+
     def vector_delete(self, coll: str, vec_id: str) -> None:
         sid = self._find_store_id(coll)
         eid = self._parse_vec_id(vec_id)
@@ -1520,6 +1573,30 @@ class NativeBackend(Backend):
         c.cdb_tx_commit(ct.byref(self._db))
         date_str = time.strftime("%Y-%m-%d")
         self._link_cache.setdefault(name, []).append((source, target, date_str, round(float(weight), 3)))
+
+    def link_add_many(self, name: str, links: list[tuple]) -> None:
+        """Adds (source store, entry ID, target store, entry ID, weight) links,
+        defining the link type if it is new."""
+        c = self.clib.lib
+        ct = self.ctypes
+        type_id, found = ct.c_uint64(), ct.c_int()
+        nb = name.encode("utf-8")
+        self._check("Link add", c.cdb_link_find_type(ct.byref(self._db), nb, len(nb), ct.byref(type_id), ct.byref(found)))
+        tid = type_id.value if found.value else self.create_link_type(name)
+        ids = {s: self._find_store_id(s) for s in {x[0] for x in links} | {x[2] for x in links}}
+        now_ns = int(time.time() * 1e9)
+
+        def add(link):
+            s_store, s_id, t_store, t_id, weight = link
+            a, b = self.b_types["cdb_ref"](), self.b_types["cdb_ref"]()
+            a.store, a.entry, b.store, b.entry = ids[s_store], s_id, ids[t_store], t_id
+            self._check("Link add", c.cdb_link_add(ct.byref(self._db), tid, a, b, float(weight), now_ns))
+
+        self._write_batches("Link add", links, add)
+        self._link_cache.pop(name, None)
+
+    def drop_store(self, name: str) -> None:
+        self._check("Drop", self.clib.lib.cdb_db_drop_store(self.ctypes.byref(self._db), self._find_store_id(name)))
 
     def link_delete(self, name: str, pairs: list[tuple[str, str]]) -> int:
         c = self.clib.lib

@@ -100,6 +100,8 @@ make install-user
    - **Vectors & Links**: Click the **Graph** tab to switch to the 2D/3D physics canvas. Drag nodes, scroll to zoom, or orbit in 3D.
 4. **Execute CMBQL Queries**: Open the console (`Ctrl+E`), compose multi-line CMBQL queries, and press `Ctrl+Enter` to run.
 
+5. **See What Commands Did**: Choose **New Sample Network Database…** in the main menu, then open **Command Effects**. See [Command Effects](USAGE.md#command-effects).
+
 ### Keyboard Shortcuts Reference
 
 | Shortcut | Action |
@@ -122,6 +124,7 @@ make install-user
 - **Full C99 `ctypes` Engine Binding (`NativeBackend`)**: Direct integration with `libcombolite.so` implementing zero-copy buffer allocations and caller-managed memory pools (17/17 tests passing).
 - **Graceful Fallback Mode (`MockBackend`)**: Ability to launch and preview the complete UI architecture with synthetic mock stores if no native library is compiled.
 - **Interactive 2D / 3D Graph Visualization**: Custom Cairo and vector math engine supporting PCA projections, rubber-band spring physics, 6-hop path-strength Dijkstra heat maps, and depth shading.
+- **Command Effects**: Measures what followed each command in stored metrics and draws it as a swarm and a before-and-after timeline, both described by a recipe saved in the database.
 - **Integrated Diagnostics & Problem Detection**: Non-blocking background CMBQL analysis providing token-level error squiggles and one-click fixes.
 - **Adwaita Responsive Architecture**: Automatic navigation split-view adapting between mobile/narrow window widths and multi-column desktop layouts.
 

@@ -60,8 +60,40 @@ Needs GTK ≥ 4.10 and libadwaita ≥ 1.4. GtkSourceView is optional (the consol
 - Stored procedures: **Save as Procedure** stores the editor text with its `$params` through `Backend.proc_save`. The **Procs** flyout can insert `call name($a)` or paste the procedure's body as a template, and can delete procedures. Implement `proc_list`, `proc_save` and `proc_delete` in `NativeBackend`.
 - `combolite_gui/graphs.py`: `GraphCanvas`, which handles pan, zoom, select, node dragging and neighbour highlighting. Also contains `ForceLayout` and `project_2d` (PCA). It uses numpy if it's installed and falls back to pure Python otherwise.
 - 2D/3D and labels: the graph tabs have a **2D | 3D** switch and an **Aa** labels toggle. 3D uses depth. In the **link graph**, link weight sets the depth, so reinforced links and nodes sit nearer the viewer (and are thicker and brighter). In the **vector graph**, cosine similarity to the selected entry (or the centroid) sets the depth, and re-selecting a node animates the re-ranking. Selecting or dragging a node paints a path-strength heat map (up to 6 hops) across both graphs. Edge strengths multiply along the strongest path. The ramp uses the app palette, going from blue (weak) through teal, green and amber to pink (strong), and nodes with no path fade out. Immediate relations are drawn thicker in proportion to their strength. Scroll or pinch zooms, and the +/− buttons do too. Drag orbits in 3D or pans in 2D, and Shift+drag pans in 3D. Clicking a node glides it to the centre, and double-clicking the background fits the view. Edges are rubber bands, so you can drag any node (in 2D or 3D) and its neighbours follow with a spring jiggle. Stretched bands thin out and turn amber, slack bands sag, and vector nodes snap back to their PCA positions on release. Hovering a node or a link opens a context box, and `panel.describe(kind, index)` controls what it shows. `link_edges` rows now carry a `weight` column, and `link_add` takes a `weight`.
+- `combolite_gui/effects.py`: effect recipes: their checks, the scoring, the timeline data and saving a result as stores (no GTK). `effects_view.py` draws them, and `netsample.py` makes the sample network database.
 - `combolite_gui/dialogs.py`: confirm and form dialogs that work on libadwaita 1.4 and 1.5+.
 - `combolite_gui/style.css`: the accent colour, per-model colours and the app's CSS classes.
+
+## Command Effects
+
+The **Command Effects** page shows what changed in stored metrics after each command. To try it, choose **New Sample Network Database…** in the main menu: four switches, eight hours of traffic and error counts, and five commands with a known effect among many without one.
+
+![The swarm with a port shutdown selected, and its timeline](docs/images/command-effects.png)
+
+- **Swarm**: each cluster is one effect (one metric of one port after one command), and each dot around its centre is one period after the command. The strongest effects are in the middle at full intensity, and periods within normal variation fade. In 3D, stronger is nearer. Grey dots are the commands. At most 1,500 dots are drawn, strongest effects first; the summary says when some are left out.
+- **Timeline**: the metric per period before and after the selected command, with the median before it (dashed) and the normal range (shaded). Other commands on the same port are dotted lines. Choose the time shown, the length of a period, and how its values are combined (for error counts, `sum`).
+- **Effects**: every effect as a table. Press Enter on a row to see its timeline.
+- **Recipe**: the JSON behind the page. **Apply** draws it, and the save button stores it in the document pool `studio_recipes`.
+- **Save the effects** (folder button) writes stores that queries can use: `NAME_effects` (table), `NAME_shapes` (a vector per effect, so that similar effects can be searched for), and the links `NAME_issued` (session → command) and `NAME_affected` (command → effect, weight = intensity).
+
+| Recipe part | Says |
+|---|---|
+| `commands` | table and columns of the commands. `match` lists the columns that commands and metrics share (device, port); a command with an empty one applies to all. A command starting with `undo_prefix` undoes the same command without it. Commands starting with a `harmless` text do not end another command's window. |
+| `sessions` | table of login sessions (optional) |
+| `metrics` | table and columns of the metrics, one value per row. Times are in seconds. |
+| `effect` | time compared before and after, period length, and how a period's values are combined |
+| `swarm` | `color_by`: `strength` (one hue) or `direction` (blue fell, red rose); `fade`: opacity of normal periods; `pin`: how many effects are labelled; `show_commands` |
+| `timeline` | what the timeline shows at first |
+
+How an effect is measured:
+
+- **Strength** is the largest change that lasts five periods, divided by the metric's normal variation. Up to 3× counts as normal. 12× or more has full intensity.
+- What happened at the same moment on ports without a command is subtracted, so a network-wide surge is not blamed on whoever typed something.
+- **Settled** is how long the metric took to stay near its new level. **Left after undo** is the part of the change that remained once the command was undone (hysteresis).
+- Another change on the same port ends the time compared; the effect is then marked as cut short.
+- An effect says what followed a command, not that the command caused it.
+
+The page reads whole tables into memory and measures them while the window waits, so very large metric tables are slow to open.
 
 ## Wiring the engine
 
